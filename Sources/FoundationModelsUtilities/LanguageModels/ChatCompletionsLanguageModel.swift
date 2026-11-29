@@ -213,6 +213,8 @@ public struct ChatCompletionsLanguageModel: Sendable, LanguageModel {
       }
     }
 
+    private static let extraContentMetadataKey = "extra_content"
+
     public func respond(
       to request: LanguageModelExecutorGenerationRequest,
       model: ChatCompletionsLanguageModel,
@@ -310,13 +312,27 @@ public struct ChatCompletionsLanguageModel: Sendable, LanguageModel {
           }
 
           if let toolCallDeltas = delta.toolCalls {
-            for toolCallDelta in toolCallDeltas {
-              let existing = toolCallRouting[toolCallDelta.index] ?? (id: "", name: "")
+            for (offset, toolCallDelta) in toolCallDeltas.enumerated() {
+              let index: Int
+              if let explicitIndex = toolCallDelta.index {
+                index = explicitIndex
+              } else if let incomingID = toolCallDelta.id,
+                !incomingID.isEmpty,
+                let existingAtOffset = toolCallRouting[offset],
+                !existingAtOffset.id.isEmpty,
+                existingAtOffset.id != incomingID
+              {
+                index = (toolCallRouting.keys.max() ?? -1) + 1
+              } else {
+                index = offset
+              }
+
+              let existing = toolCallRouting[index] ?? (id: "", name: "")
               let routing = (
                 id: existing.id + (toolCallDelta.id ?? ""),
                 name: existing.name + (toolCallDelta.function?.name ?? "")
               )
-              toolCallRouting[toolCallDelta.index] = routing
+              toolCallRouting[index] = routing
 
               guard !routing.id.isEmpty, !routing.name.isEmpty else { continue }
 
@@ -333,6 +349,22 @@ public struct ChatCompletionsLanguageModel: Sendable, LanguageModel {
                   )
                 )
               )
+
+              if let extraContent = toolCallDelta.extraContent,
+                let encoded = try? JSONEncoder().encode(extraContent),
+                let jsonString = String(data: encoded, encoding: .utf8)
+              {
+                await channel.send(
+                  .toolCalls(
+                    entryID: toolCallsEntryID,
+                    action: .toolCall(
+                      id: routing.id,
+                      name: routing.name,
+                      action: .updateMetadata([Self.extraContentMetadataKey: jsonString])
+                    )
+                  )
+                )
+              }
             }
           } else if let text = delta.content {
             await channel.send(
@@ -506,12 +538,21 @@ public struct ChatCompletionsLanguageModel: Sendable, LanguageModel {
             ChatCompletionsClient.ChatMessage(
               role: .assistant,
               toolCalls: toolCalls.map { call in
-                ChatCompletionsClient.ToolCall(
+                let extraContent: ChatCompletionsClient.RawJSONValue? =
+                  if let jsonString = try? call.metadata[Self.extraContentMetadataKey]?.value(String.self),
+                    let data = jsonString.data(using: .utf8)
+                  {
+                    try? JSONDecoder().decode(ChatCompletionsClient.RawJSONValue.self, from: data)
+                  } else {
+                    nil
+                  }
+                return ChatCompletionsClient.ToolCall(
                   id: call.id,
                   function: ChatCompletionsClient.ToolCall.FunctionCall(
                     name: call.toolName,
                     arguments: call.arguments.jsonString
-                  )
+                  ),
+                  extraContent: extraContent
                 )
               },
               reasoningContent: consumePendingReasoning()
@@ -800,10 +841,65 @@ private struct ChatCompletionsClient {
     }
   }
 
+  enum RawJSONValue: Codable, Sendable, Equatable {
+    case object([String: RawJSONValue])
+    case array([RawJSONValue])
+    case string(String)
+    case integer(Int64)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    init(from decoder: Decoder) throws {
+      let container = try decoder.singleValueContainer()
+      if container.decodeNil() {
+        self = .null
+      } else if let bool = try? container.decode(Bool.self) {
+        self = .bool(bool)
+      } else if let integer = try? container.decode(Int64.self) {
+        self = .integer(integer)
+      } else if let number = try? container.decode(Double.self) {
+        self = .number(number)
+      } else if let string = try? container.decode(String.self) {
+        self = .string(string)
+      } else if let array = try? container.decode([RawJSONValue].self) {
+        self = .array(array)
+      } else if let object = try? container.decode([String: RawJSONValue].self) {
+        self = .object(object)
+      } else {
+        throw DecodingError.dataCorruptedError(
+          in: container,
+          debugDescription: "Unsupported JSON value"
+        )
+      }
+    }
+
+    func encode(to encoder: Encoder) throws {
+      var container = encoder.singleValueContainer()
+      switch self {
+      case .object(let value): try container.encode(value)
+      case .array(let value): try container.encode(value)
+      case .string(let value): try container.encode(value)
+      case .integer(let value): try container.encode(value)
+      case .number(let value): try container.encode(value)
+      case .bool(let value): try container.encode(value)
+      case .null: try container.encodeNil()
+      }
+    }
+  }
+
   struct ToolCall: Codable {
     var id: String
     var type = "function"
     var function: FunctionCall
+    var extraContent: RawJSONValue?
+
+    private enum CodingKeys: String, CodingKey {
+      case id
+      case type
+      case function
+      case extraContent = "extra_content"
+    }
 
     struct FunctionCall: Codable {
       var name: String
@@ -853,10 +949,19 @@ private struct ChatCompletionsClient {
     }
 
     struct ToolCallDelta: Decodable {
-      let index: Int
+      let index: Int?
       let id: String?
       let type: String?
       let function: FunctionCallDelta?
+      let extraContent: RawJSONValue?
+
+      private enum CodingKeys: String, CodingKey {
+        case index
+        case id
+        case type
+        case function
+        case extraContent = "extra_content"
+      }
 
       struct FunctionCallDelta: Decodable {
         let name: String?
